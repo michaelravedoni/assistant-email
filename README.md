@@ -11,7 +11,7 @@ Client mail (Apple Mail, Postbox, Thunderbird…)
 Assistant Email (barre de menus ✉︎ + fenêtre)
         │  conversation + dictée + profil (ton, signature, modèles TXT/MD)
         ▼
-commande « agy -p » en arrière-plan (abonnement déjà connecté)
+agy déjà démarré en arrière-plan (abonnement déjà connecté)
         │  brouillon rédigé
         ▼
 fenêtre : vous corrigez, ajustez (« plus court », « ajoute que… »)
@@ -59,6 +59,16 @@ La rédaction tourne en tâche de fond : la fenêtre affiche l'étape en cours e
 Vous pouvez ouvrir un autre message pendant ce temps (jusqu'à 3 rédactions en parallèle) : les brouillons sont gardés par
 conversation et signalés dans la liste. Le modèle d'IA se choisit dans Réglages › Options avancées (« Charger la liste »
 interroge agy). Chaque rédaction écrit ses durées dans `journal.log` (modèles, envoyés, démarrage d'agy, réponse).
+
+## agy prêt d'avance (réponses plus rapides)
+Sur les 5 à 6 s d'un appel `agy -p`, le modèle n'en prend qu'environ 2 : le reste est le démarrage d'agy. L'app garde donc
+un agy **déjà démarré** en arrière-plan (mode `stream-json`, dans un dossier temporaire vide, sans aucun message envoyé).
+Une demande de brouillon ou de résumé lui envoie son prompt, lit la réponse, ferme ce processus et en relance aussitôt un
+neuf pour la fois suivante : chaque demande part d'une conversation vierge, rien n'est retenu d'un email à l'autre.
+Il est lancé à l'ouverture de l'app, relancé si vous changez la commande, le modèle ou le délai dans les Réglages, renouvelé
+au bout d'une heure, et fermé à la sortie. S'il n'est pas disponible (rédactions en parallèle, processus arrêté, ancienne
+commande `gemini`), l'app revient à l'appel `agy -p` habituel. `journal.log` indique « agy préchauffé » quand il a servi.
+Pour le désactiver : Réglages › Options avancées › « Garder agy prêt en arrière-plan ».
 
 ## Résumé du fil et dictée
 Pour un fil de plusieurs messages, **Résumer le fil** affiche en tête de conversation qui demande quoi, les engagements pris
@@ -122,7 +132,7 @@ assistant_email/
   imap_client.py   IMAP : liste, fil de discussion, dépôt du brouillon
   messages.py      lecture des emails (texte, HTML), destinataires de la réponse
   prompt.py        consignes envoyées à l'IA et lecture de sa réponse
-  gemini.py        appel « agy -p » en mode headless (ou l'ancien « gemini »), dans un dossier vide
+  gemini.py        appel d'agy en mode headless (processus préchauffé, sinon « agy -p », ou l'ancien « gemini »), dans un dossier vide
   sauvegarde.py    copies datées, export et import des profils et réglages
   updater.py       recherche de nouvelle version (Releases GitHub)
   action_rapide.py action « Répondre avec l'IA » de Mail

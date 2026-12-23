@@ -513,6 +513,8 @@ textarea { resize: vertical; line-height: 1.55; }
                 <button class="btn ghost" id="b-modeles" type="button">Charger la liste</button></div>
               <datalist id="liste-modeles"></datalist>
               <div class="help" id="modeles-aide">Le bouton lit la liste actuelle auprès d'agy (elle évolue avec le temps). Vide : modèle par défaut d'agy.</div></div>
+            <div class="f full"><label class="check"><input type="checkbox" id="rg-agy_prechauffe"> Garder agy prêt en arrière-plan (réponses plus rapides)</label>
+              <div class="help">Un agy est lancé d'avance et attend la prochaine demande ; chaque demande repart d'une conversation neuve.</div></div>
             <div class="f"><label>Délai maximum (secondes)</label><input type="number" id="rg-gemini_delai"></div>
             <div class="f"><label>Messages affichés dans la liste</label><input type="number" id="rg-nb_messages"></div>
             <div class="f"><label>Port local</label><input type="number" id="rg-port"></div>
@@ -1003,6 +1005,7 @@ const RG = ["gemini_chemin", "gemini_modele", "gemini_delai", "nb_messages", "po
 function rendreReglages() {
   RG.forEach(k => $("rg-" + k).value = ETAT.reglages[k] == null ? "" : ETAT.reglages[k]);
   $("rg-resume_auto").checked = !!ETAT.reglages.resume_auto; majMoteurDictee();
+  $("rg-agy_prechauffe").checked = ETAT.reglages.agy_prechauffe !== false;
   SRC.rg = (ETAT.reglages.sources_globales || []).map(s => ({ ...s })); rendreSources("rg");
   $("rg-version").textContent = "· version " + (ETAT.version || "");
   $("rg-jeton-etat").innerHTML = ETAT.jeton_github ? '<span class="status-ok">· enregistré</span>' : "";
@@ -1017,6 +1020,7 @@ $("b-modeles").onclick = () => busy($("b-modeles"), async () => {
 });
 $("b-reglages").onclick = () => busy($("b-reglages"), async () => {
   const v = {}; RG.forEach(k => v[k] = $("rg-" + k).value); v.sources_globales = SRC.rg; v.resume_auto = $("rg-resume_auto").checked;
+  v.agy_prechauffe = $("rg-agy_prechauffe").checked;
   if ($("rg-jeton_github").value) v.jeton_github = $("rg-jeton_github").value;
   await api("/api/reglages", v); await charger(); toast("✓ Réglages enregistrés.");
 });

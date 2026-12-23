@@ -33,7 +33,9 @@ def main(argv=None) -> int:
         return selftest()
     if "--web" in argv or sys.platform != "darwin":
         from . import config, server
+        from . import gemini
         srv = server.LocalServer(int(config.load_settings().get("port", 8765))).start()
+        gemini.prechauffer_en_fond(config.load_settings())
         print("Assistant Email : %s" % srv.url())
         if "--sans-navigateur" not in argv:
             webbrowser.open(srv.url())
@@ -42,6 +44,7 @@ def main(argv=None) -> int:
                 time.sleep(3600)
         except KeyboardInterrupt:
             srv.stop()
+            gemini.arreter_rechange()
         return 0
     from .barre_menus import main as menubar_main
     return menubar_main()

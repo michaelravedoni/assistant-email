@@ -11,7 +11,7 @@ import rumps
 
 import webbrowser
 
-from . import action_rapide, config, journal, macos, sauvegarde, server
+from . import action_rapide, config, gemini, journal, macos, sauvegarde, server
 
 
 ICON = Path(__file__).parent / "assets" / "barre_menus@2x.png"
@@ -110,12 +110,14 @@ class AssistantApp(rumps.App):
         if self.window is not None and self.window.poll() is None:
             self.window.terminate()
         self.srv.stop()
+        gemini.arreter_rechange()
         rumps.quit_application()
 
 
 def main() -> int:
     journal.ecrire("démarrage (frozen=%s, exécutable=%s)" % (getattr(sys, "frozen", False), sys.executable))
     sauvegarde.sauvegarder_si_modifie()
+    gemini.prechauffer_en_fond(config.load_settings())     # agy prêt avant la première demande
     action_rapide.lire_declencheur(age_max=0)     # ignore un déclencheur resté d'une session précédente
     try:
         action_rapide.installer()
