@@ -25,6 +25,27 @@ from assistant_email import (brouillon, config, gemini, imap_client, keychain, m
                              modeles, prompt, server, service)
 
 MODELES = Path(TMP) / "modeles"
+AGY = str(Path(TMP) / "bin" / "agy")
+
+
+def controle(**valeurs):
+    """Réglages du faux agy, lus à la réception du message (donc valables aussi pour un agy déjà lancé)."""
+    Path(os.environ["FAKE_GEMINI_LOG"] + ".ctrl").write_text(json.dumps(valeurs), encoding="utf-8")
+
+
+def dernier_appel():
+    return json.loads(Path(os.environ["FAKE_GEMINI_LOG"]).read_text(encoding="utf-8"))
+
+
+def attendre_rechange(delai=10):
+    """Attend le processus de rechange relancé en arrière-plan après une demande."""
+    fin = time.time() + delai
+    while time.time() < fin:
+        r = gemini._RECHANGE
+        if r is not None and r.vivant():
+            return r
+        time.sleep(0.05)
+    raise AssertionError("pas de processus agy de rechange")
 
 
 def setUpModule():
@@ -40,7 +61,11 @@ def setUpModule():
         fake.parent.mkdir(exist_ok=True)
         fake.write_text((ROOT / "tests" / src).read_text(encoding="utf-8"), encoding="utf-8")
         fake.chmod(0o755)
-    config.save_settings({"gemini_chemin": str(Path(TMP) / "bin" / "agy")})
+    config.save_settings({"gemini_chemin": AGY})
+
+
+def tearDownModule():
+    gemini.arreter_rechange()
 
 
 def profil():
@@ -273,7 +298,9 @@ class TestImap(unittest.TestCase):
 class TestPromptEtGemini(unittest.TestCase):
     def setUp(self):
         fake_imap.reset()
-        os.environ.pop("FAKE_GEMINI_FAIL", None)
+        controle()
+        for t in list(gemini._FOND):
+            t.join(timeout=10)          # préchauffage laissé par le test précédent
         self.p = profil()
 
     def test_prompt(self):
@@ -298,8 +325,7 @@ class TestPromptEtGemini(unittest.TestCase):
         self.assertEqual(r["modeles_utilises"], ["devis.md"])
         self.assertTrue(r["corps"].endswith("Atelier Exemple"))
         self.assertNotIn("**", r["corps"])
-        log = json.loads(Path(os.environ["FAKE_GEMINI_LOG"]).read_text(encoding="utf-8"))
-        self.assertEqual(log["mode"], "json")
+        log = dernier_appel()
         self.assertIn("--output-format", log["argv"])
         self.assertIn("--print-timeout", log["argv"])
         self.assertIn("4800 CHF", log["prompt"])
@@ -354,11 +380,123 @@ class TestPromptEtGemini(unittest.TestCase):
             os.environ["PATH"] = old
 
     def test_erreur_gemini(self):
-        os.environ["FAKE_GEMINI_FAIL"] = "1"
-        with self.assertRaises(gemini.GeminiError) as ctx:
-            service.generate(self.p["id"], "c", "d")
-        self.assertIn("connectez-vous", str(ctx.exception))
-        os.environ.pop("FAKE_GEMINI_FAIL")
+        controle(FAKE_GEMINI_FAIL="1")
+        for prechauffe in (True, False):
+            if prechauffe:
+                gemini.prechauffer(config.load_settings())
+            else:
+                gemini.arreter_rechange()
+                config.save_settings({"agy_prechauffe": False})
+            with self.assertRaises(gemini.GeminiError) as ctx:
+                service.generate(self.p["id"], "c", "d")
+            self.assertIn("connectez-vous", str(ctx.exception))
+        config.save_settings({"agy_prechauffe": True})
+
+    def test_appel_direct_sans_prechauffage(self):
+        config.save_settings({"agy_prechauffe": False})
+        try:
+            gemini.arreter_rechange()
+            r = service.generate(self.p["id"], "conv", "oui")
+            self.assertIn("6 semaines", r["corps"])
+            log = dernier_appel()
+            self.assertEqual(log["mode"], "json")
+            self.assertIn("-p", log["argv"])
+            time.sleep(0.3)
+            self.assertIsNone(gemini._RECHANGE)                  # rien n'est lancé d'avance
+        finally:
+            config.save_settings({"agy_prechauffe": True})
+
+    def test_prechauffage(self):
+        settings = config.load_settings()
+        self.assertTrue(gemini.prechauffer(settings))
+        r1 = gemini._RECHANGE
+        time.sleep(0.3)
+        self.assertTrue(r1.vivant())                             # attend sans message
+        self.assertFalse(Path(r1.workdir).exists() and any(Path(r1.workdir).iterdir()))
+        texte, info = gemini.run_detailed("Bonjour é", settings)
+        self.assertIn("6 semaines", texte)
+        self.assertTrue(info.get("prechauffe"))
+        self.assertEqual(info["modele"], "gemini-3-flash")
+        log = dernier_appel()
+        self.assertEqual((log["mode"], log["prompt"]), ("stream", "Bonjour é"))
+        self.assertNotIn("-p", log["argv"])
+        self.assertIn("--print-timeout", log["argv"])
+        self.assertGreater(log["attente"], 0.2)                  # le message est arrivé sur un agy déjà démarré
+        self.assertTrue(Path(log["cwd"]).name.startswith("assistant-email-"))
+        self.assertIsNotNone(r1.proc.returncode)                 # processus utilisé puis fermé
+        self.assertFalse(Path(r1.workdir).exists())
+        r2 = attendre_rechange()                                 # un neuf pour la demande suivante
+        self.assertIsNot(r1, r2)
+        gemini.run_detailed("Deuxième", settings)
+        log2 = dernier_appel()
+        self.assertEqual(log2["prompt"], "Deuxième")
+        self.assertNotEqual(log["pid"], log2["pid"])             # chaque demande : conversation neuve
+        self.assertEqual(log2["pid"], r2.proc.pid)
+
+    def test_prechauffage_suit_les_reglages(self):
+        gemini.prechauffer(config.load_settings())
+        ancien = gemini._RECHANGE
+        service.save_settings({"gemini_modele": "gemini-3-pro", "gemini_delai": 100})
+        try:
+            fin = time.time() + 10
+            while (gemini._RECHANGE is None or gemini._RECHANGE is ancien) and time.time() < fin:
+                time.sleep(0.05)
+            nouveau = gemini._RECHANGE
+            self.assertIsNot(nouveau, ancien)
+            self.assertIsNotNone(ancien.proc.returncode)         # l'ancien est fermé
+            self.assertEqual(nouveau.cle[1:], ("gemini-3-pro", 100))
+            service.generate(self.p["id"], "conv", "oui")
+            log = dernier_appel()
+            self.assertEqual(log["pid"], nouveau.proc.pid)
+            self.assertEqual(log["argv"][log["argv"].index("--model") + 1], "gemini-3-pro")
+            # Réglage changé sans passer par l'interface : le rechange ne correspond plus, appel direct
+            r = attendre_rechange()
+            config.save_settings({"gemini_modele": "autre"})
+            service.generate(self.p["id"], "conv", "oui")
+            log = dernier_appel()
+            self.assertEqual(log["mode"], "json")
+            self.assertEqual(log["argv"][log["argv"].index("--model") + 1], "autre")
+            self.assertIsNotNone(r.proc.returncode)
+        finally:
+            service.save_settings({"gemini_modele": "", "gemini_delai": 240})
+
+    def test_rechange_mort_ou_plante(self):
+        settings = config.load_settings()
+        gemini.prechauffer(settings)
+        gemini._RECHANGE.proc.kill()
+        gemini._RECHANGE.proc.wait()
+        texte, info = gemini.run_detailed("x", settings)          # mort avant la demande : appel direct
+        self.assertIn("6 semaines", texte)
+        self.assertFalse(info.get("prechauffe"))
+        self.assertEqual(dernier_appel()["mode"], "json")
+        attendre_rechange()
+        controle(FAKE_AGY_CRASH="1")                              # plante sans réponse : appel direct
+        texte, info = gemini.run_detailed("y", settings)
+        self.assertIn("6 semaines", texte)
+        self.assertEqual(dernier_appel()["mode"], "json")
+
+    def test_rechange_qui_ne_quitte_pas(self):
+        settings = config.load_settings()
+        gemini.prechauffer(settings)
+        controle(FAKE_AGY_RESTE="1")
+        t0 = time.time()
+        texte, info = gemini.run_detailed("x", settings)
+        self.assertTrue(info.get("prechauffe"))
+        self.assertLess(time.time() - t0, 10)                    # réponse lue sans attendre la fin du processus
+
+    def test_pas_de_rechange_pour_gemini_et_arret(self):
+        config.save_settings({"gemini_chemin": str(Path(TMP) / "bin" / "gemini")})
+        try:
+            self.assertFalse(gemini.prechauffer(config.load_settings()))
+            self.assertIsNone(gemini._RECHANGE)
+        finally:
+            config.save_settings({"gemini_chemin": AGY})
+        self.assertTrue(gemini.prechauffer(config.load_settings()))
+        r = gemini._RECHANGE
+        gemini.arreter_rechange()
+        self.assertIsNone(gemini._RECHANGE)
+        self.assertIsNotNone(r.proc.returncode)
+        self.assertFalse(Path(r.workdir).exists())
 
     def test_html(self):
         raw = fake_imap.make("<h@x>", "a@x", "moi@exemple.ch", "S", "Mon, 12 Oct 2026 09:00:00 +0200",
@@ -442,7 +580,7 @@ class TestServeur(unittest.TestCase):
 
     def test_annulation(self):
         p = profil()
-        os.environ["FAKE_GEMINI_SLEEP"] = "20"
+        controle(FAKE_GEMINI_SLEEP="20")
         try:
             code, r = self.call("/api/generer", {"profil": p["id"], "conversation": "Bonjour", "dictee": "ok", "async": True})
             self._attendre(r["tache"], etats=("en_cours",))
@@ -451,7 +589,7 @@ class TestServeur(unittest.TestCase):
             t = self._attendre(r["tache"])
             self.assertEqual(t["etat"], "annule", t)
         finally:
-            os.environ.pop("FAKE_GEMINI_SLEEP", None)
+            controle()
 
     def test_resume_du_fil(self):
         p = profil()

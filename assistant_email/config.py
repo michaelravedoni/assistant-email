@@ -30,6 +30,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "dictee_moteur": "macos",   # « macos » (dictée du système) ou « openwhispr » (application externe)
     "dictee_raccourci": "",     # raccourci OpenWhispr, affiché en aide (vide : touche par défaut)
     "resume_auto": False,       # résumer automatiquement les fils de 3 messages ou plus
+    "agy_prechauffe": True,     # garder un agy démarré d'avance pour répondre plus vite
 }
 
 DEFAULT_PROFILE: Dict[str, Any] = {
@@ -84,6 +85,7 @@ def save_settings(values: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("gemini_delai", "port", "nb_messages"):
         data[key] = int(data[key])
     data["resume_auto"] = str(data.get("resume_auto")).lower() in ("true", "1", "oui")
+    data["agy_prechauffe"] = str(data.get("agy_prechauffe")).lower() in ("true", "1", "oui")
     if data.get("dictee_moteur") not in ("macos", "openwhispr"):
         data["dictee_moteur"] = "macos"
     data["sources_globales"] = clean_sources(data.get("sources_globales"))

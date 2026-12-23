@@ -5,9 +5,15 @@ Commande par défaut : « agy » (Antigravity CLI), en mode headless :
 Au-delà d'une certaine taille, le prompt passe par l'entrée standard (--input-format stream-json)
 pour ne pas dépasser la limite de longueur d'une ligne de commande macOS.
 L'ancienne commande « gemini » (Gemini CLI) reste prise en charge si elle est configurée.
+
+Préchauffage : agy met 3 à 4 s à démarrer avant de pouvoir répondre. On garde donc un processus « de rechange »
+lancé d'avance en mode stream-json (dans un dossier vide, sans message). Une demande lui envoie son prompt, lit
+l'événement « result », ferme le processus et en relance un neuf pour la fois suivante : chaque demande part ainsi
+d'une conversation vierge. Sans rechange utilisable, on revient à l'appel « agy -p » habituel.
 """
 from __future__ import annotations
 
+import atexit
 import glob
 import json
 import os
@@ -21,10 +27,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import config, journal
 from .prompt import INSTRUCTION_COURTE
 
 COMMANDES = ("agy", "gemini")      # ordre de préférence pour la détection automatique
 MAX_ARG_BYTES = 150000             # au-delà : prompt envoyé par l'entrée standard
+AGE_MAX_RECHANGE = 3600            # un processus de rechange plus vieux est remplacé (s)
 
 
 class GeminiError(Exception):
@@ -237,6 +245,236 @@ def _label(line: str) -> str:
     return line[:160]
 
 
+def _attendre(proc: "subprocess.Popen", t0: float, delai: int, cancel: Optional[threading.Event],
+              fini: Optional[threading.Event] = None) -> None:
+    """Attend la fin du processus (ou l'événement fini), en surveillant l'annulation et le délai."""
+    while proc.poll() is None and not (fini is not None and fini.is_set()):
+        if cancel is not None and cancel.is_set():
+            _arreter(proc)
+            raise Cancelled("Rédaction annulée.")
+        if time.time() - t0 > delai + 30:
+            _arreter(proc)
+            raise GeminiError("L'IA n'a pas répondu à temps (%d s). Réessayez ou augmentez le délai dans les "
+                              "réglages." % (delai + 30))
+        time.sleep(0.05)
+
+
+def _est_resultat(line: str) -> bool:
+    line = line.strip()
+    if not line.startswith("{") or '"result"' not in line:
+        return False
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(obj, dict) and obj.get("event") == "result"
+
+
+# ---------- processus de rechange (préchauffé) ----------
+
+def prechauffage_actif(settings: Dict[str, Any]) -> bool:
+    return bool(settings.get("agy_prechauffe", True))
+
+
+def _cle(path: str, settings: Dict[str, Any]) -> Tuple[str, str, int]:
+    return (path, str(settings.get("gemini_modele") or ""), int(settings.get("gemini_delai", 240)))
+
+
+class _Rechange:
+    """Un agy démarré d'avance en mode stream-json, qui attend son unique message sur l'entrée standard."""
+
+    def __init__(self, path: str, settings: Dict[str, Any]) -> None:
+        self.path = path
+        self.cle = _cle(path, settings)
+        self.workdir = tempfile.mkdtemp(prefix="assistant-email-")  # dossier vide : l'IA n'a rien à lire
+        # Le délai d'agy compte peut-être depuis son lancement : on lui laisse de quoi attendre, notre propre
+        # minuterie (à partir de l'envoi du message) fait respecter le délai des réglages.
+        cmd = [path, "--input-format", "stream-json", "--output-format", "stream-json",
+               "--print-timeout", "%ds" % (self.cle[2] + AGE_MAX_RECHANGE + 120)]
+        if self.cle[1]:
+            cmd += ["--model", self.cle[1]]
+        self.out: List[str] = []
+        self.err: List[str] = []
+        self.emit: Optional[Callable[[str, str], None]] = None
+        self.resultat = threading.Event()
+        self.debut = time.time()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         cwd=self.workdir, env=_env_with(path), text=True, encoding="utf-8",
+                                         errors="replace")
+        except OSError:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            raise
+        self.lecteurs = [threading.Thread(target=self._lire, args=(self.proc.stdout, self.out, "sortie"), daemon=True),
+                         threading.Thread(target=self._lire, args=(self.proc.stderr, self.err, "info"), daemon=True)]
+        for t in self.lecteurs:
+            t.start()
+
+    def _lire(self, flux, store: List[str], kind: str) -> None:
+        try:
+            for line in flux:
+                store.append(line)
+                if kind == "sortie" and _est_resultat(line):
+                    self.resultat.set()
+                emit = self.emit
+                label = _label(line) if emit else ""
+                if label:
+                    emit(kind, label)
+        except (ValueError, OSError):
+            pass
+
+    def vivant(self) -> bool:
+        return self.proc.poll() is None
+
+    def age(self) -> float:
+        return time.time() - self.debut
+
+    def fermer(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        if self.proc.poll() is None:
+            _arreter(self.proc)
+        else:
+            _fermer(self.proc)
+        shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+_RECHANGE: Optional[_Rechange] = None
+_VERROU_RECHANGE = threading.Lock()
+_FOND: List[threading.Thread] = []    # dernier préchauffage lancé en arrière-plan (les tests l'attendent)
+_ENTRETIEN: List[None] = []      # non vide : la boucle d'entretien tourne
+
+
+def _prendre_rechange(path: str, settings: Dict[str, Any]) -> Optional[_Rechange]:
+    """Retire le processus de rechange s'il convient à cette demande (sinon le ferme et renvoie None)."""
+    global _RECHANGE
+    with _VERROU_RECHANGE:
+        r, _RECHANGE = _RECHANGE, None
+    if r is None:
+        return None
+    if r.cle == _cle(path, settings) and r.vivant() and r.age() < AGE_MAX_RECHANGE:
+        return r
+    r.fermer()
+    return None
+
+
+def prechauffer(settings: Dict[str, Any]) -> bool:
+    """Prépare (ou garde) un agy de rechange pour ces réglages. Renvoie True si un processus est prêt."""
+    global _RECHANGE
+    path = find_gemini(settings.get("gemini_chemin", "")) if prechauffage_actif(settings) else None
+    if not path or not is_agy(path):
+        arreter_rechange()
+        return False
+    cle = _cle(path, settings)
+    with _VERROU_RECHANGE:
+        r = _RECHANGE
+        if r is not None and r.cle == cle and r.vivant() and r.age() < AGE_MAX_RECHANGE:
+            return True
+        _RECHANGE = None
+        if r is not None:
+            r.fermer()
+        try:
+            _RECHANGE = _Rechange(path, settings)
+        except OSError as exc:
+            journal.ecrire("préchauffage d'agy impossible : %s" % exc)
+            return False
+    _demarrer_entretien()
+    return True
+
+
+def prechauffer_en_fond(settings: Dict[str, Any]) -> None:
+    """Comme prechauffer, sans bloquer (la détection de la commande peut interroger le shell de connexion)."""
+    def tache() -> None:
+        try:
+            prechauffer(settings)
+        except Exception:  # pragma: no cover
+            journal.erreur("préchauffage d'agy")
+    t = threading.Thread(target=tache, daemon=True)
+    _FOND[:] = [t]
+    t.start()
+
+
+def _demarrer_entretien() -> None:
+    """Remplace de temps en temps un processus de rechange trop ancien, pour qu'il soit prêt à la prochaine demande."""
+    with _VERROU_RECHANGE:
+        if _ENTRETIEN:
+            return
+        _ENTRETIEN.append(None)
+
+    def boucle() -> None:
+        while True:
+            time.sleep(60)
+            with _VERROU_RECHANGE:
+                r = _RECHANGE
+            if r is not None and r.vivant() and r.age() >= AGE_MAX_RECHANGE:
+                try:
+                    prechauffer(config.load_settings())
+                except Exception:  # pragma: no cover
+                    journal.erreur("renouvellement d'agy")
+
+    threading.Thread(target=boucle, daemon=True).start()
+
+
+def arreter_rechange() -> None:
+    """Ferme le processus de rechange (à la sortie de l'app ou si les réglages ne s'y prêtent plus)."""
+    global _RECHANGE
+    with _VERROU_RECHANGE:
+        r, _RECHANGE = _RECHANGE, None
+    if r is not None:
+        r.fermer()
+
+
+atexit.register(arreter_rechange)
+
+
+def _run_rechange(r: _Rechange, prompt: str, settings: Dict[str, Any], emit: Callable[[str, str], None],
+                  cancel: Optional[threading.Event]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Envoie le prompt au processus de rechange. None : le processus n'a rien donné, on repasse par « agy -p »."""
+    delai = int(settings.get("gemini_delai", 240))
+    t0 = time.time()
+    try:
+        r.emit = emit
+        emit("demarrage", "agy déjà prêt, envoi de la demande…")
+        message = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+
+        def ecrire() -> None:
+            try:
+                r.proc.stdin.write(message)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    r.proc.stdin.close()   # un seul message : agy s'arrête après sa réponse
+                except (OSError, ValueError):
+                    pass
+
+        threading.Thread(target=ecrire, daemon=True).start()
+        _attendre(r.proc, t0, delai, cancel, r.resultat)
+        if r.resultat.is_set():
+            try:
+                r.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        for t in r.lecteurs:
+            t.join(timeout=2 if r.proc.poll() is not None else 0.2)
+    finally:
+        r.fermer()
+    stdout, stderr = "".join(r.out).strip(), "".join(r.err).strip()
+    if not r.resultat.is_set():
+        journal.ecrire("agy préchauffé sans réponse (code %s), nouvel essai avec agy -p : %s"
+                       % (r.proc.returncode, (stderr or stdout)[-300:]))
+        return None
+    text, meta = parse_agy(stdout)      # lève GeminiError si agy signale une erreur
+    if not text:
+        raise GeminiError(_explain("(code %s) %s" % (r.proc.returncode, (stderr or "réponse vide").strip())))
+    info: Dict[str, Any] = {"duree": round(time.time() - t0, 1), "commande": os.path.basename(r.path),
+                            "prechauffe": True}
+    info.update(meta)
+    return text, info
+
+
 def run_detailed(prompt: str, settings: Dict[str, Any], on_event: Optional[Callable[[str, str], None]] = None,
                  cancel: Optional[threading.Event] = None) -> Tuple[str, Dict[str, Any]]:
     """Lance l'IA et renvoie (texte, infos). on_event(type, texte) signale l'avancement ; cancel l'interrompt."""
@@ -245,6 +483,22 @@ def run_detailed(prompt: str, settings: Dict[str, Any], on_event: Optional[Calla
     if not path:
         raise GeminiError("Commande « agy » introuvable. Indiquez son chemin dans les réglages "
                           "(dans un terminal : which agy).")
+    if not (is_agy(path) and prechauffage_actif(settings)):
+        return _run_froid(path, prompt, settings, emit, cancel)
+    try:
+        r = _prendre_rechange(path, settings)
+        if r is not None:
+            res = _run_rechange(r, prompt, settings, emit, cancel)
+            if res is not None:
+                return res
+        return _run_froid(path, prompt, settings, emit, cancel)
+    finally:
+        prechauffer_en_fond(settings)        # un processus neuf pour la prochaine demande
+
+
+def _run_froid(path: str, prompt: str, settings: Dict[str, Any], emit: Callable[[str, str], None],
+               cancel: Optional[threading.Event]) -> Tuple[str, Dict[str, Any]]:
+    """Appel classique : un processus lancé pour cette seule demande (« agy -p », ou l'ancien « gemini »)."""
     if is_agy(path):
         cmd, stdin = _agy_command(path, prompt, settings)
     else:
@@ -256,7 +510,6 @@ def run_detailed(prompt: str, settings: Dict[str, Any], on_event: Optional[Calla
     t0 = time.time()
     out: List[str] = []
     err: List[str] = []
-    activite = [t0]
     try:
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -280,7 +533,6 @@ def run_detailed(prompt: str, settings: Dict[str, Any], on_event: Optional[Calla
             try:
                 for line in flux:
                     store.append(line)
-                    activite[0] = time.time()
                     label = _label(line)
                     if label:
                         emit(kind, label)
@@ -292,15 +544,7 @@ def run_detailed(prompt: str, settings: Dict[str, Any], on_event: Optional[Calla
                    threading.Thread(target=lire, args=(proc.stderr, err, "info"), daemon=True)]
         for t in threads:
             t.start()
-        while proc.poll() is None:
-            if cancel is not None and cancel.is_set():
-                _arreter(proc)
-                raise Cancelled("Rédaction annulée.")
-            if time.time() - t0 > delai + 30:
-                _arreter(proc)
-                raise GeminiError("L'IA n'a pas répondu à temps (%d s). Réessayez ou augmentez le délai dans les "
-                                  "réglages." % (delai + 30))
-            time.sleep(0.15)
+        _attendre(proc, t0, delai, cancel)
         for t in threads[1:]:
             t.join(timeout=5)
         _fermer(proc)

@@ -44,6 +44,7 @@ def save_settings(values: Dict[str, Any]) -> Dict[str, Any]:
         keychain.set_password(updater.TOKEN_ACCOUNT, token)
     out = config.save_settings(values)
     sauvegarde.sauvegarder_si_modifie()
+    gemini.prechauffer_en_fond(out)       # commande, modèle ou délai changés : nouvel agy de rechange
     return out
 
 
@@ -222,7 +223,8 @@ def generate(profile_id: str, conversation_text: str, dictation: str, subject_hi
     result["duree_ia"] = info.get("duree")
     result["taille_prompt"] = len(text)
     detail = ", ".join("%s %.1f s" % (n, t - chrono[i][1]) for i, (n, t) in enumerate(chrono[1:]))
-    journal.ecrire("rédaction : %s ; prompt %d Ko ; modèle %s" % (detail, len(text) // 1024, result["modele"] or "défaut"))
+    journal.ecrire("rédaction : %s ; prompt %d Ko ; modèle %s%s" % (detail, len(text) // 1024, result["modele"] or "défaut",
+                                                                   " ; agy préchauffé" if info.get("prechauffe") else ""))
     if not result["corps"]:
         raise gemini.GeminiError("Réponse de l'IA vide ou illisible :\n" + raw[-1000:])
     result["corps"] = brouillon.add_signature(profile, result["corps"])
